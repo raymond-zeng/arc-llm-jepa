@@ -5,19 +5,38 @@ objective over (serialized train pairs, transformation code). We reuse its hidde
 chosen layer as a semantic ranking/steering signal. The exact-match oracle in evolve.py stays
 PRIMARY; these signals only rank/guide and are weighted << 1.
 
+## Contract with the fine-tune (finetune.py) -- MUST match or every cosine is noise
+
+This embedder is matched to a checkpoint trained as:
+
+    finetune.py --additive_mask --lbd 0.1 --gamma 1.0   (predictors=0, plain=False, last_token=-1)
+
+Consequences, each load-bearing:
+
+  * No predictor token. `--predictors 0` means no `<|predictor_k|>`/`[PRED]` is ever appended; the
+    JEPA loss aligns Enc(task) directly with Enc(program). So Pred(Enc(task)) == Enc(task) and
+    `predict_target` is just `encode` (no token appended). The prior is cos(Enc(task), Enc(program)).
+  * Chat-template views. Both views go through apply_chat_template(add_generation_prompt=False) on a
+    SINGLE user-role message (training used messages[1:2] for the task and messages[2:3] re-roled to
+    "user" for the program). So `encode(text)` wraps `text` as one user turn and templates it. The
+    task content is json.dumps([{"input":..,"output":..}, ...]) -- the exact arc_training.jsonl form.
+  * add_special_tokens=False at tokenization (the template already emits the specials).
+  * Last layer, last real token (hidden_states[-1], last_token=-1).
+  * additive_mask is a training-time one-forward-pass trick; on a RoPE model each masked block
+    encodes identically to an independent forward pass, so separate encode() calls reproduce it.
+
 Two embedding backends sit behind one informal `Embedder` interface (encode / predict_target):
 
   * HFEmbedder              - transformers forward with output_hidden_states. Verified path; loads
                               a SECOND copy of the weights (separate from the vLLM generator).
-  * VllmHiddenStateEmbedder - uses vLLM's hidden-state extraction system (vllm >= 0.18). Can reuse
-                              the generator engine (one weight copy) when that engine is built with
-                              `extraction_config(...)`; otherwise it spins up its own extraction
-                              engine. Coded to the documented example API -- the file format of the
-                              example KV connector is version-specific, so ALWAYS run `smoke_check`
-                              (evolve.py does this automatically on the vLLM path) before trusting
-                              it. If it fails, the prime suspect is `_read_states`.
+                              Implements the contract above.
+  * VllmHiddenStateEmbedder - vLLM hidden-state extraction (vllm >= 0.18). NOT YET updated to the
+                              chat-template / JSON / no-predictor contract -- it will emit
+                              off-distribution embeddings for the current checkpoint. Use the HF
+                              backend until it is brought in line. See its docstring.
 """
 import glob
+import json
 import os
 from typing import Optional
 
@@ -57,23 +76,18 @@ def compose_score(pass_count, avg_cell, prior, behavioral,
     return score
 
 
-def _fmt_grid(grid) -> str:
-    return "\n".join(" ".join(str(c) for c in row) for row in grid)
-
-
 def serialize_task(train_pairs) -> str:
-    """Canonical task serialization for JEPA embedding (view-1).
+    """Canonical task serialization for JEPA embedding (view-1): the JSON the fine-tune trained on.
 
-    MUST match the task view used during the LLM-JEPA fine-tune. Kept independent of evolve.py's
-    prompt formatting so the two contracts can diverge without coupling. If this drifts from the
-    trainer, every cosine becomes off-distribution noise (smoke_check catches only the catastrophic
-    cases) -- keep it in sync with the training script.
+    Matches the user-message content in datasets/arc_training.jsonl, i.e. json.dumps of a list of
+    {"input": grid, "output": grid} dicts with default separators. Keys are re-emitted in
+    input/output order so the string is stable regardless of the caller's dict order. The chat-
+    template wrapping is applied by the embedder (it needs the tokenizer), NOT here -- this returns
+    only the inner content. If this drifts from the trainer, every cosine becomes off-distribution
+    noise (smoke_check catches only the catastrophic cases) -- keep it in sync with the dataset.
     """
-    blocks = []
-    for pair in train_pairs:
-        blocks.append("input:\n" + _fmt_grid(pair["input"]))
-        blocks.append("output:\n" + _fmt_grid(pair["output"]))
-    return "\n".join(blocks)
+    pairs = [{"input": p["input"], "output": p["output"]} for p in train_pairs]
+    return json.dumps(pairs)
 
 
 def build_synthetic_task(train_inputs, predicted_outputs) -> str:
@@ -82,15 +96,16 @@ def build_synthetic_task(train_inputs, predicted_outputs) -> str:
     return serialize_task(pairs)
 
 
-def prior_score(pred_target_emb, program_emb) -> float:
-    """Program-prior: cos(Pred(Enc(task)), Enc(program)). The learned 'right kind of program'
-    signal -- the high-value, high-Goodhart term."""
-    return cosine(pred_target_emb, program_emb)
+def prior_score(task_emb, program_emb) -> float:
+    """Program-prior: cos(Enc(task), Enc(program)). With predictors=0 the predictor is identity, so
+    this is exactly the alignment the JEPA loss optimized -- the high-value, high-Goodhart term."""
+    return cosine(task_emb, program_emb)
 
 
 def behavioral_score(real_task_emb, synthetic_task_emb) -> float:
     """Behavioral-as-task: cos(Enc(real task), Enc(task rebuilt from candidate outputs)). Grounded
-    in what the program DID; note it is largely an embedding-space proxy for avg_cell_match."""
+    in what the program DID. NB: task-vs-task was not directly trained (the loss aligned task<->program),
+    so it is more off-label than the prior, and largely an embedding-space proxy for avg_cell_match."""
     return cosine(real_task_emb, synthetic_task_emb)
 
 
@@ -103,7 +118,12 @@ def _is_grid(value) -> bool:
 # --------------------------------------------------------------------------- #
 
 class JepaScorer:
-    """Caches the two task-level embeddings and exposes batched scoring + an opt-in prefilter."""
+    """Caches the task embedding and exposes batched scoring + an opt-in prefilter.
+
+    With predictors=0, Pred(Enc(task)) == Enc(task), so a single cached task embedding serves both
+    the prior target and the behavioral "real task" anchor. (If you retrain with --predictors>0,
+    reintroduce a distinct predict_target() and split the two cached vectors.)
+    """
 
     def __init__(self, embedder, prior_weight=0.01, behavioral_weight=0.01,
                  use_prior=True, use_behavioral=True):
@@ -112,14 +132,11 @@ class JepaScorer:
         self.behavioral_weight = behavioral_weight
         self.use_prior = use_prior
         self.use_behavioral = use_behavioral
-        self._real_task_emb = None
-        self._pred_target_emb = None
+        self._task_emb = None
         self._train_inputs = None
 
     def begin_task(self, train_pairs):
-        task_str = serialize_task(train_pairs)
-        self._real_task_emb = self.embedder.encode([task_str])[0]
-        self._pred_target_emb = self.embedder.predict_target([task_str])[0]
+        self._task_emb = self.embedder.encode([serialize_task(train_pairs)])[0]
         self._train_inputs = [p["input"] for p in train_pairs]
 
     def _synthetic_for(self, per_pair_predicted) -> Optional[str]:
@@ -133,12 +150,12 @@ class JepaScorer:
         """Single-candidate score (used for the handful of seeds). Returns (behavioral, prior)."""
         prior = None
         if self.use_prior:
-            prior = prior_score(self._pred_target_emb, self.embedder.encode([program])[0])
+            prior = prior_score(self._task_emb, self.embedder.encode([program])[0])
         behavioral = None
         if self.use_behavioral:
             synth = self._synthetic_for(per_pair_predicted)
             if synth is not None:
-                behavioral = behavioral_score(self._real_task_emb, self.embedder.encode([synth])[0])
+                behavioral = behavioral_score(self._task_emb, self.embedder.encode([synth])[0])
         return behavioral, prior
 
     def score_many(self, programs, per_pair_predicted_list):
@@ -147,7 +164,7 @@ class JepaScorer:
         priors = [None] * len(programs)
         if self.use_prior and programs:
             prog_embs = self.embedder.encode(programs)
-            priors = [prior_score(self._pred_target_emb, prog_embs[i]) for i in range(len(programs))]
+            priors = [prior_score(self._task_emb, prog_embs[i]) for i in range(len(programs))]
 
         behaviorals = [None] * len(programs)
         if self.use_behavioral and programs:
@@ -160,21 +177,21 @@ class JepaScorer:
             if synth_texts:
                 synth_embs = self.embedder.encode(synth_texts)
                 for j, i in enumerate(synth_idx):
-                    behaviorals[i] = behavioral_score(self._real_task_emb, synth_embs[j])
+                    behaviorals[i] = behavioral_score(self._task_emb, synth_embs[j])
         return list(zip(behaviorals, priors))
 
     def prefilter(self, children, keep_n, reserve_frac, rng):
-        """OPT-IN, RISKY: cull oversampled children by cosine to the predicted target BEFORE they
-        are executed. This can discard a program that would have passed the train pairs, so it is
-        off by default; prefer executing all children (cheap) and letting compose_score rank them.
-        Keeps the top-by-cosine plus a random exploration reserve drawn from the low-cosine tail.
+        """OPT-IN, RISKY: cull oversampled children by cosine to the task embedding BEFORE they are
+        executed. This can discard a program that would have passed the train pairs, so it is off by
+        default; prefer executing all children (cheap) and letting compose_score rank them. Keeps the
+        top-by-cosine plus a random exploration reserve drawn from the low-cosine tail.
 
         `children` is a list of (program, parent, origin) tuples. No-op if not oversampled.
         """
         if len(children) <= keep_n:
             return children
         embs = self.embedder.encode([c[0] for c in children])
-        sims = [cosine(self._pred_target_emb, embs[i]) for i in range(len(children))]
+        sims = [cosine(self._task_emb, embs[i]) for i in range(len(children))]
         order = sorted(range(len(children)), key=lambda i: sims[i], reverse=True)
         reserve = max(int(reserve_frac * keep_n), 0)
         cut = max(keep_n - reserve, 0)
@@ -190,7 +207,7 @@ class JepaScorer:
 
 def smoke_check(embedder):
     """Cheap fail-fast for a broken/degenerate embedder -- the most likely failure mode of a
-    mis-restored [PRED] row or a mis-read vLLM extraction file. This is NOT a semantic-quality
+    mis-restored checkpoint or a mis-read vLLM extraction file. This is NOT a semantic-quality
     check; it only verifies the embedder discriminates inputs and isn't collapsed. Returns
     (ok: bool, report: str)."""
     prog_a = "def solve(grid):\n    return grid\n"
@@ -205,7 +222,7 @@ def smoke_check(embedder):
     ok = (self_sim > 0.999) and (prog_diff < 0.9995) and (pred_diff < 0.9995)
     report = (f"smoke_check: self_sim={self_sim:.4f} (want >0.999), "
               f"prog_diff={prog_diff:.4f} (want <1), pred_diff={pred_diff:.4f} (want <1) -> "
-              f"{'OK' if ok else 'FAIL (embedder looks collapsed / [PRED] or _read_states wrong)'}")
+              f"{'OK' if ok else 'FAIL (embedder looks collapsed / wrong layer or read path)'}")
     return ok, report
 
 
@@ -214,11 +231,16 @@ def smoke_check(embedder):
 # --------------------------------------------------------------------------- #
 
 class HFEmbedder:
-    """transformers forward path for hidden states. Loads a LoRA adapter onto its base (via peft)
-    or a merged checkpoint. Verified; uses a second copy of the weights."""
+    """transformers forward path for hidden states, matched to the finetune.py contract.
 
-    def __init__(self, model_path, base_model=None, pred_token="[PRED]", embed_layer=-1,
-                 device="cuda", dtype=None, batch_size=16):
+    Loads a merged checkpoint (base_model=None) or a LoRA adapter onto its base (via peft). Verified;
+    uses a second copy of the weights. `encode` and `predict_target` are identical (predictors=0):
+    each wraps its input as ONE user-role chat message, applies the checkpoint's chat template, and
+    reads the last-layer / last-real-token hidden state.
+    """
+
+    def __init__(self, model_path, base_model=None, embed_layer=-1,
+                 device="cuda", dtype=None, batch_size=16, pred_token=None):
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         if dtype is None:
@@ -226,9 +248,10 @@ class HFEmbedder:
         self.embed_layer = embed_layer
         self.batch_size = batch_size
         self.device = device
-        self.pred_token = pred_token
+        # pred_token is accepted for interface compatibility but unused: this checkpoint trained
+        # predictors=0, so no token is appended for the predicted target.
 
-        # Load the tokenizer FROM THE CHECKPOINT (not the base) so [PRED] keeps its trained id.
+        # Tokenizer FROM THE CHECKPOINT: carries the trained chat template + any vocab the merge saved.
         self.tokenizer = AutoTokenizer.from_pretrained(model_path)
         self.tokenizer.padding_side = "right"
 
@@ -237,9 +260,6 @@ class HFEmbedder:
             base = AutoModelForCausalLM.from_pretrained(
                 base_model, torch_dtype=dtype, output_hidden_states=True
             )
-            # Resize the base to the checkpoint vocab BEFORE attaching the adapter, so a saved
-            # [PRED] row (modules_to_save / trainable_token_indices) lines up instead of being
-            # clobbered by a post-hoc fresh init.
             if base.get_input_embeddings().weight.shape[0] != len(self.tokenizer):
                 base.resize_token_embeddings(len(self.tokenizer))
             self.model = PeftModel.from_pretrained(base, model_path)
@@ -252,40 +272,25 @@ class HFEmbedder:
 
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
-
-        assert pred_token in self.tokenizer.get_vocab(), (
-            f"{pred_token!r} not in tokenizer at {model_path!r}. The JEPA checkpoint must save the "
-            f"tokenizer with the trained predictor token."
-        )
-        self.pred_id = self.tokenizer.convert_tokens_to_ids(pred_token)
         self.model.to(device).eval()
-        self._warn_if_pred_untrained()
 
-    def _warn_if_pred_untrained(self):
-        """Cheap guard: a freshly resized [PRED] row is a small-norm random vector, so its norm is
-        usually a strong low outlier vs trained rows. Raise on all-zeros; warn on extreme outlier.
-        smoke_check / golden logging is the real validation."""
-        with torch.no_grad():
-            emb = self.model.get_input_embeddings().weight.detach()
-            row = emb[self.pred_id].float()
-            if torch.allclose(row, torch.zeros_like(row)):
-                raise ValueError(
-                    f"{self.pred_token} embedding is all zeros -- it was not restored from the JEPA "
-                    f"checkpoint. Check modules_to_save / trainable_token_indices in training."
-                )
-            med = emb.float().norm(dim=1).median().item()
-            row_norm = row.norm().item()
-            if med > 0 and row_norm < 0.2 * med:
-                print(f"[jepa] WARNING: {self.pred_token} row norm {row_norm:.3f} << median token "
-                      f"norm {med:.3f}; the trained predictor row may not have loaded. Inspect "
-                      f"smoke_check output (run with --jepa_golden_check).")
+    def _wrap(self, text):
+        """Format one piece of content as the single user-role chat view the fine-tune embedded."""
+        return self.tokenizer.apply_chat_template(
+            [{"role": "user", "content": text}],
+            tokenize=False, add_generation_prompt=False,
+        )
 
     @torch.no_grad()
     def _embed(self, texts):
         out = []
         for i in range(0, len(texts), self.batch_size):
-            batch = texts[i:i + self.batch_size]
-            enc = self.tokenizer(batch, return_tensors="pt", padding=True, truncation=True).to(self.device)
+            batch = [self._wrap(t) for t in texts[i:i + self.batch_size]]
+            # add_special_tokens=False: the chat template already emitted BOS/role/eot tokens.
+            enc = self.tokenizer(
+                batch, return_tensors="pt", padding=True, truncation=True,
+                add_special_tokens=False,
+            ).to(self.device)
             hidden = self.model(**enc).hidden_states[self.embed_layer]   # [B, T, d]
             last_idx = enc["attention_mask"].sum(dim=1) - 1              # right padding -> last real token
             gather = last_idx.view(-1, 1, 1).expand(-1, 1, hidden.size(-1))
@@ -297,7 +302,8 @@ class HFEmbedder:
         return self._embed(list(texts))
 
     def predict_target(self, tasks):
-        return self._embed([t + self.pred_token for t in tasks])
+        # predictors=0 => the predicted target for a task is just its own encoding.
+        return self._embed(list(tasks))
 
 
 # --------------------------------------------------------------------------- #
@@ -333,12 +339,14 @@ class VllmHiddenStateEmbedder:
     been built with extraction_config(...)); otherwise builds its own extraction-only engine
     (correct, but a second weight copy, so no memory win vs HF).
 
-    ##################### VERIFY BEFORE TRUSTING #####################
-    The example KV connector writes per-request hidden states to `storage_path`; the on-disk naming
-    and tensor layout are version-specific. `_read_states` is coded to the documented shape
-    [seq_len, n_extracted_layers, hidden]. If `smoke_check` FAILS, fix `_read_states` for your
-    connector/version -- it is by far the most likely thing to be wrong. Fall back any time with
-    --jepa_backend hf.
+    ##################### NOT YET MATCHED TO THE FINE-TUNE CONTRACT #####################
+    Unlike HFEmbedder, this backend does NOT wrap inputs in the chat template, appends a pred_token
+    that the predictors=0 checkpoint never trained, and its on-disk read path is version-specific.
+    It will produce OFF-DISTRIBUTION embeddings for the current checkpoint. Before trusting it:
+      (1) apply the same `_wrap` chat-template + add_special_tokens=False contract as HFEmbedder,
+      (2) make predict_target == encode (no pred_token), and
+      (3) fix `_read_states` for your connector's file format (the prime suspect if smoke_check fails).
+    Until then, use --jepa_backend hf.
     """
 
     def __init__(self, model_path, storage_path, extract_layers, embed_layer,
@@ -361,9 +369,6 @@ class VllmHiddenStateEmbedder:
         os.makedirs(self.storage_path, exist_ok=True)
 
         self.tokenizer = AutoTokenizer.from_pretrained(model_path)
-        assert pred_token in self.tokenizer.get_vocab(), (
-            f"{pred_token!r} not in tokenizer at {model_path!r}."
-        )
 
         if engine is not None:
             self.engine = engine          # shared with the coder; must carry extraction_config(...)
@@ -388,10 +393,11 @@ class VllmHiddenStateEmbedder:
     def _read_states(self, n):
         """Load the n most-recent per-request hidden-state files in request order.
 
-        ##### VERIFY: connector-specific file format. #####
+        ##### VERIFY: connector-specific file format AND request->file ordering. #####
         Expected per-request tensor shape: [seq_len, len(extract_layers), hidden]. We take the last
-        token (prefill of the full prompt -- the [PRED] token for predict_target) at the requested
-        layer position. Adapt the key/indexing to your connector if smoke_check fails.
+        token at the requested layer position. vLLM does not guarantee output order matches input
+        order, so positional alignment here is unverified -- adapt to your connector if smoke_check
+        (or an order-alignment check) fails.
         """
         from safetensors import safe_open
 
@@ -439,8 +445,8 @@ def build_embedder(backend, model_path, base_model=None, pred_token="[PRED]", em
                    shared_engine=None, storage_path=None, extract_layers=None, batch_size=16,
                    gpu_memory_utilization=0.45, max_model_len=None):
     if backend == "hf":
-        return HFEmbedder(model_path, base_model=base_model, pred_token=pred_token,
-                          embed_layer=embed_layer, batch_size=batch_size)
+        return HFEmbedder(model_path, base_model=base_model, embed_layer=embed_layer,
+                          batch_size=batch_size, pred_token=pred_token)
     if backend == "vllm":
         return VllmHiddenStateEmbedder(
             model_path, storage_path=storage_path, extract_layers=extract_layers,
